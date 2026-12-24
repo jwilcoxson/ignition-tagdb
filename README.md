@@ -119,7 +119,8 @@ finally:
 - Each table is copied the first time the transaction uses it. Changes are only written to tags on commit.
 - If something else changed one of the modified tables in the meantime, commit raises a `busy` error and discards the transaction's changes. Retry from the start.
 - Transactions expire after `timeout` milliseconds without use (default 30000).
-- `CREATE`, `DROP` and `ALTER` take effect immediately and are not rolled back.
+- `CREATE`, `DROP` and `ALTER` take effect immediately and are not rolled back. Commit or roll back pending edits to that table first. A no-op `CREATE TABLE IF NOT EXISTS` preserves pending edits.
+- Commit writes one tag at a time. If a write fails, earlier writes may persist. Likewise, if `ALTER` writes the dataset but fails to update documentation, inspect the schema and defaults before retrying.
 - Tables are written one at a time, so a tag write failure partway through a commit can leave earlier tables changed.
 
 ## Supported SQL

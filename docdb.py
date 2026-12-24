@@ -697,12 +697,14 @@ def _tag_root(value, path):
 
 def _load(path):
     """(root, docs) for a collection tag, or None if the tag does not exist."""
-    qv = system.tag.readBlocking([path])[0]
+    qv, dtype = system.tag.readBlocking([path, path + ".dataType"])
     if not qv.quality.isGood():
         q = str(qv.quality)
         if "NotFound" in q:
             return None
         raise DocDbError("cannot read %s: %s" % (path, q), "database")
+    if not dtype.quality.isGood() or str(dtype.value).lower() != "document":
+        raise DocDbError("%s is not a Document tag" % path, "database")
     root = _tag_root(qv.value, path)
     if root and "docs" not in root:
         raise DocDbError("%s is not a docdb collection: it has content but no \"docs\" object"
@@ -945,7 +947,9 @@ class Collection(object):
         """Delete the collection's tag."""
         with _lock:
             if _load(self.path) is not None:
-                system.tag.deleteTags([self.path])
+                q = system.tag.deleteTags([self.path])[0]
+                if not q.isGood():
+                    raise DocDbError("cannot delete %s: %s" % (self.path, q), "database")
 
 
 def collection(name, database=""):
