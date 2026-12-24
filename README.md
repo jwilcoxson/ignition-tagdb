@@ -1,6 +1,9 @@
 # ignition-tagdb
 
-Use Ignition Dataset memory tags as a small SQL database.
+Use Ignition memory tags as a small database. The repo has two independent scripts, and you can install either one alone:
+
+- [`tagdb.py`](tagdb.py): SQL tables in Dataset tags, covered first below
+- [`docdb.py`](docdb.py): MongoDB-style collections in Document tags, covered in [Document collections](#document-collections-docdb)
 
 `tagdb` is a single project library script for [Ignition](https://inductiveautomation.com/) by Inductive Automation. A tag folder is a database, each Dataset tag in it is a table, and you query it with functions modeled on `system.db`. The SQL is parsed and executed in the script, so there is no database connection to set up.
 
@@ -180,6 +183,82 @@ To avoid this, send all writes through one place, such as a Gateway message hand
 Open transactions are lost if the script restarts, for example when the project is saved.
 
 Table rules are stored as JSON in the tag's **Documentation** property. Editing or clearing that text removes the table's primary key, defaults and `NOT NULL` rules.
+
+## Document collections (docdb)
+
+`docdb` stores nested, JSON-like documents. A tag folder is a database and each Document tag in it is a collection. Method names, filters and updates follow [pymongo](https://pymongo.readthedocs.io/).
+
+To install it, paste [`docdb.py`](docdb.py) into a Project Library script named `docdb`. Collections live in `[default]DocDB` unless you edit `DATABASES`. It needs Ignition 8.0 or later.
+
+```python
+recipes = docdb.collection("Recipes")
+
+recipes.insert_one({
+    "name": "Cola",
+    "tags": ["cold"],
+    "steps": [{"op": "mix", "temp": 40}, {"op": "fill", "temp": 5}],
+})
+
+hot = recipes.find({"steps.temp": {"$gt": 30}}, sort=[("name", 1)], limit=10)
+cola = recipes.find_one({"name": "Cola"})
+
+recipes.update_one({"name": "Cola"}, {"$set": {"steps.0.temp": 45}, "$inc": {"rev": 1}})
+recipes.delete_many({"tags": "obsolete"})
+```
+
+The tag is created by the first insert. Reading a collection that does not exist returns nothing rather than an error, so check the spelling if results are unexpectedly empty.
+
+### Collection methods
+
+| Method | Returns |
+| --- | --- |
+| `find(filter=None, projection=None, sort=None, skip=0, limit=0)` | List of dicts |
+| `find_one(filter=None, projection=None, sort=None)` | Dict, or `None` |
+| `count_documents(filter=None)` | Number of matches |
+| `distinct(field, filter=None)` | Sorted list of values |
+| `insert_one(document)` | Result with `inserted_id` |
+| `insert_many(documents)` | Result with `inserted_ids` |
+| `update_one(filter, update, upsert=False)`, `update_many(...)` | Result with `matched_count`, `modified_count`, `upserted_id` |
+| `replace_one(filter, replacement, upsert=False)` | Same as `update_one` |
+| `delete_one(filter)`, `delete_many(filter)` | Result with `deleted_count` |
+| `drop()` | `None`; deletes the tag |
+
+`docdb.collection(name, database="")` opens a collection and `docdb.list_collection_names(database="")` lists them. As in tagdb, `database` is a name from `DATABASES` or a folder path starting with `[`.
+
+### Filters and updates
+
+- **Comparison**: `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin`, `$exists`, `$not`
+- **Text**: `$regex` with `$options`, or a compiled `re` pattern
+- **Arrays**: `$all`, `$size`, `$elemMatch`. A plain value matches an array that contains it.
+- **Logic**: `$and`, `$or`, `$nor`
+- **Updates**: `$set`, `$unset`, `$inc`, `$push`, `$addToSet`, `$pull`, `$setOnInsert`. `$push` and `$addToSet` accept `$each`.
+
+Dotted paths such as `steps.0.temp` and `steps.temp` reach into objects and arrays.
+
+### Differences from MongoDB
+
+- `find` returns a list, not a cursor. Pass `sort`, `skip` and `limit` as arguments instead of chaining them.
+- `_id` must be a string. One is generated if you leave it out.
+- `insert_many` and `update_many` are all-or-nothing: if one document is rejected, nothing is saved.
+- Objects are equal when they have the same fields and values, in any order.
+- Field names cannot be empty, contain `.` or start with `$`.
+- There is no `aggregate`, index, transaction or positional `$` operator.
+
+### Storage
+
+Each tag holds `{"docs": {"<_id>": {...}}}`. Dates are stored as `{"$date": milliseconds}` and returned as dates. A tag with other content is refused rather than overwritten.
+
+The same limits as tagdb apply. Every query reads the whole collection, every change rewrites it, and the write lock is not shared between the Gateway, clients, Designers or projects (see [Concurrency](#concurrency)).
+
+Failures raise `docdb.DocDbError`, whose `kind` is `query`, `update`, `value`, `constraint` (duplicate `_id`) or `database`.
+
+### Tests
+
+The docdb tests use a stand-in for `system.tag`, so they run without a Gateway:
+
+```bash
+jython tests/test_docdb.py
+```
 
 ## License
 
