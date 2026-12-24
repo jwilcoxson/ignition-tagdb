@@ -43,7 +43,12 @@ class FakeTags(object):
         self.fail_writes = False
 
     def readBlocking(self, paths):
-        return [QV(self.tags[p][2]) if p in self.tags else QV(None, "Bad_NotFound") for p in paths]
+        out = []
+        for path in paths:
+            p, _, prop = path.partition(".")
+            out.append(QV(self.tags[p][1 if prop == "dataType" else 2])
+                       if p in self.tags else QV(None, "Bad_NotFound"))
+        return out
 
     def writeBlocking(self, paths, values):
         if self.fail_writes:
@@ -68,6 +73,7 @@ class FakeTags(object):
     def deleteTags(self, paths):
         for p in paths:
             del self.tags[p]
+        return [Quality("Good") for _ in paths]
 
     def browse(self, folder, flt):
         return Results({"name": p[len(folder) + 1:], "dataType": t[1]} for p, t in self.tags.items()
@@ -227,6 +233,15 @@ class DocDbTest(unittest.TestCase):
         self.assertEqual({"_id": "b", "v": 1}, self.c.find_one({"_id": "b"}))
         self.fails("update", self.c.replace_one, {"_id": "b"}, {"_id": "z"})
         self.fails("value", self.c.replace_one, {"_id": "b"}, {"$set": {"a": 1}})
+
+    def test_drop_checks_type_and_quality(self):
+        self.seed()
+        self.tags.tags[self.path][1] = "String"
+        self.fails("database", self.c.drop)
+        self.fails("database", self.c.insert_one, {})
+        self.tags.tags[self.path][1] = "Document"
+        self.tags.deleteTags = lambda paths: [Quality("Bad_AccessDenied")]
+        self.fails("database", self.c.drop)
 
     def test_delete_and_drop(self):
         self.seed()

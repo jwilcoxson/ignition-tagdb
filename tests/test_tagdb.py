@@ -374,6 +374,26 @@ class TransactionTest(TagDbTestCase):
         tagdb.commitTransaction(self.tx)
         self.assertEqual((9, 0), (self.priority(), one("SELECT COUNT(*) FROM Stations")))
 
+    def test_pending_changes_survive_ddl(self):
+        self.set(9, tx=self.tx)
+        run("CREATE TABLE IF NOT EXISTS Alarms (a INT)", tx=self.tx)
+        for sql in ["ALTER TABLE Alarms ADD x INT", "DROP TABLE Alarms"]:
+            self.fails("tx", run, sql, tx=self.tx)
+        self.assertEqual(9, one('SELECT Priority FROM "[default]TagDB/Alarms" WHERE id=1', tx=self.tx))
+        tagdb.commitTransaction(self.tx)
+        self.assertEqual(9, self.priority())
+
+    def test_expired_commit(self):
+        tx = tagdb.beginTransaction(timeout=500)
+        self.set(9, tx=tx)
+        tagdb._eng().txs[tx].last -= 0.75
+        self.fails("tx", tagdb.commitTransaction, tx)
+        self.assertEqual(3, self.priority())
+
+    def test_order_alias_after_star(self):
+        rows = q("SELECT *, -id AS reversed FROM Alarms ORDER BY reversed")
+        self.assertEqual([4, 3, 2, 1], [r[0] for r in rows])
+
     def test_rollback(self):
         self.set(9, tx=self.tx)
         tagdb.rollbackTransaction(self.tx)
@@ -492,6 +512,7 @@ class FakeTags(object):
     def deleteTags(self, paths):
         for p in paths:
             del self.tags[p]
+        return [Quality("Good") for _ in paths]
 
     def browse(self, folder, flt):
         found = [t for p, t in self.tags.items()
@@ -552,6 +573,16 @@ class IgnitionStoreTest(TagDbTestCase):
         self.fails("database", tagdb.runQuery, "SELECT * FROM Number")
         del self.tags.tags["[default]TagDB/Empty"]
         self.assertEqual(["Alarms", "Stations"], tagdb.getTables())
+
+    def test_drop_checks_type_and_quality(self):
+        self.tags.tags["[default]TagDB/Other"] = {"dataType": "String", "value": None}
+        self.fails("database", run, "DROP TABLE Other")
+        self.tags.deleteTags = lambda paths: [Quality("Bad_AccessDenied")]
+        self.fails("database", run, "DROP TABLE Alarms")
+
+    def test_failed_metadata_write(self):
+        self.tags.configure = lambda *args: [Quality("Bad_AccessDenied")]
+        self.fails("database", run, "ALTER TABLE Alarms ADD Area TEXT DEFAULT 'main'")
 
     def test_failed_write(self):
         self.tags.write_quality = "Bad_AccessDenied"

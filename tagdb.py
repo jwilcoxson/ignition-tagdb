@@ -27,6 +27,7 @@ import time
 import uuid
 import threading
 import datetime as _dt
+from contextlib import contextmanager
 from functools import cmp_to_key
 
 # ------------------------------------------------------------------ settings
@@ -1255,10 +1256,10 @@ class _Session(object):
         self.dirty = tx.dirty if tx else set()
 
     def table(self, name):
-        key = name.lower()
+        path = self.eng.path(self.folder, name)
+        key = path.lower()
         t = self.cache.get(key)
         if t is None:
-            path = self.eng.path(self.folder, name)
             t = self.eng.store.read_table(path)
             if t is None:
                 raise TagDbError("no such table: %s" % name)
@@ -1315,7 +1316,7 @@ def _exec_select(st, sess, params):
         rows = [r for r in rows if _truth(wf(r, None))]
 
     # output columns: (name, fn, source type or None)
-    out = []
+    out, aliases = [], {}
     for item in st["items"]:
         if item[0] == "star":
             q = item[1]
@@ -1334,10 +1335,10 @@ def _exec_select(st, sess, params):
                 name = alias or node[2]
             else:
                 name = alias or text
+            if alias:
+                aliases[alias.lower()] = len(out)
             out.append((name, comp.c(node, True), styp))
 
-    aliases = dict((item[2].lower(), i) for i, item in enumerate(st["items"])
-                   if item[0] == "expr" and item[2])
     order = []
     for node, desc in st["order"]:
         if node[0] == "lit" and isinstance(node[1], _int_types) and not isinstance(node[1], bool):
@@ -1518,7 +1519,7 @@ class _Tx(object):
     def __init__(self, txid, folder, timeout_ms):
         self.id = txid
         self.folder = folder
-        self.timeout = max(int(timeout_ms), 1000) / 1000.0
+        self.timeout = max(int(timeout_ms), 1) / 1000.0
         self.cache = {}
         self.dirty = set()
         self.lock = threading.RLock()
@@ -1587,13 +1588,14 @@ class _Engine(object):
                                  "and there are %d supplied." % (npos, len(params)), "request")
         self.reap()
         kind = st["type"]
-        if kind in ("create", "drop", "alter"):
-            return self.ddl(st, params, database, txid)
+        ddl = kind in ("create", "drop", "alter")
         if txid:
-            tx = self.get_tx(txid)
-            with tx.lock:
-                tx.touch()
+            with self.active_tx(txid) as tx:
+                if ddl:
+                    return self.ddl(st, params, tx.folder, tx)
                 return self.dispatch(st, _Session(self, tx.folder, tx), params)
+        if ddl:
+            return self.ddl(st, params, self.folder(database), None)
         sess = _Session(self, self.folder(database))
         if kind == "select":
             return self.dispatch(st, sess, params)
@@ -1613,67 +1615,72 @@ class _Engine(object):
             return _exec_update(st, sess, params)
         return _exec_delete(st, sess, params)
 
-    def ddl(self, st, params, database, txid):
-        tx = self.get_tx(txid) if txid else None
-        folder = tx.folder if tx else self.folder(database)
+    def ddl(self, st, params, folder, tx):
         path = self.path(folder, st["table"])
+        key = path.lower()
         with self.lock:
+            if tx and key in tx.dirty:
+                if st["type"] == "create" and st["ifnot"] and self.store.exists(path):
+                    return ("update", 0, None)
+                raise TagDbError("commit or roll back pending changes to %s first" % path, "tx")
+            result = self.apply_ddl(st, params, folder, path)
             if tx:
-                tx.cache.pop(st["table"].lower(), None)
-                tx.dirty.discard(st["table"].lower())
-            if st["type"] == "create":
-                if self.store.exists(path):
-                    if st["ifnot"]:
-                        return ("update", 0, None)
-                    raise TagDbError("table %s already exists" % st["table"])
-                meta = {"tagdb": 1, "pk": None}
-                names, types = [], []
-                for c in st["cols"]:
-                    if c["name"].lower() in [n.lower() for n in names]:
-                        raise TagDbError("duplicate column name: %s" % c["name"])
-                    names.append(c["name"])
-                    types.append(_column_meta(c, params, meta))
-                    if c["pk"]:
-                        if meta["pk"]:
-                            raise TagDbError("table has more than one primary key")
-                        meta["pk"] = c["name"]
-                if st["pk"]:
+                tx.cache.pop(key, None)
+            return result
+
+    def apply_ddl(self, st, params, folder, path):
+        if st["type"] == "create":
+            if self.store.exists(path):
+                if st["ifnot"]:
+                    return ("update", 0, None)
+                raise TagDbError("table %s already exists" % st["table"])
+            meta = {"tagdb": 1, "pk": None}
+            names, types = [], []
+            for c in st["cols"]:
+                if c["name"].lower() in [n.lower() for n in names]:
+                    raise TagDbError("duplicate column name: %s" % c["name"])
+                names.append(c["name"])
+                types.append(_column_meta(c, params, meta))
+                if c["pk"]:
                     if meta["pk"]:
                         raise TagDbError("table has more than one primary key")
-                    meta["pk"] = st["pk"]
-                    if st["pk"].lower() not in [n.lower() for n in names]:
-                        raise TagDbError("no such column: %s" % st["pk"])
-                self.store.create_table(path, names, types, meta)
-                self.bump(path)
-                return ("update", 0, None)
-            if st["type"] == "drop":
-                if not self.store.exists(path):
-                    if st["ifexists"]:
-                        return ("update", 0, None)
-                    raise TagDbError("no such table: %s" % st["table"])
-                self.store.drop_table(path)
-                self.bump(path)
-                return ("update", 0, None)
-            # alter add column
-            sess = _Session(self, folder)
-            t = sess.table(st["table"])
-            c = st["col"]
-            if t.col_index(c["name"], False) is not None:
-                raise TagDbError("duplicate column name: %s" % c["name"])
-            if c["pk"]:
-                raise TagDbError("cannot add a PRIMARY KEY column")
-            typ = _column_meta(c, params, t.meta)
-            fill = _coerce(_default_value(t.meta, c["name"]), typ, c["name"])
-            if c["notnull"] and fill is None and t.rows:
-                raise TagDbError("cannot add a NOT NULL column with default value NULL", "constraint")
-            t.cols.append(c["name"])
-            t.types.append(typ)
-            t.rows = [list(r) + [fill] for r in t.rows]
-            t.meta["tagdb"] = 1
-            t.meta_changed = True
-            self.write(t)
+                    meta["pk"] = c["name"]
+            if st["pk"]:
+                if meta["pk"]:
+                    raise TagDbError("table has more than one primary key")
+                meta["pk"] = st["pk"]
+                if st["pk"].lower() not in [n.lower() for n in names]:
+                    raise TagDbError("no such column: %s" % st["pk"])
+            self.store.create_table(path, names, types, meta)
+            self.bump(path)
             return ("update", 0, None)
-
+        if st["type"] == "drop":
+            if not self.store.exists(path):
+                if st["ifexists"]:
+                    return ("update", 0, None)
+                raise TagDbError("no such table: %s" % st["table"])
+            self.store.drop_table(path)
+            self.bump(path)
+            return ("update", 0, None)
+        # alter add column
+        sess = _Session(self, folder)
+        t = sess.table(st["table"])
+        c = st["col"]
+        if t.col_index(c["name"], False) is not None:
+            raise TagDbError("duplicate column name: %s" % c["name"])
+        if c["pk"]:
+            raise TagDbError("cannot add a PRIMARY KEY column")
+        typ = _column_meta(c, params, t.meta)
+        fill = _coerce(_default_value(t.meta, c["name"]), typ, c["name"])
+        if c["notnull"] and fill is None and t.rows:
+            raise TagDbError("cannot add a NOT NULL column with default value NULL", "constraint")
+        t.cols.append(c["name"])
+        t.types.append(typ)
+        t.rows = [list(r) + [fill] for r in t.rows]
+        t.meta["tagdb"] = 1
+        t.meta_changed = True
+        self.write(t)
+        return ("update", 0, None)
     # -- transactions
     def begin(self, database, timeout_ms):
         tx = _Tx(uuid.uuid4().hex, self.folder(database), timeout_ms or TX_DEFAULT_TIMEOUT_MS)
@@ -1692,15 +1699,29 @@ class _Engine(object):
         for tx in list(self.txs.values()):
             if now - tx.last > tx.timeout and tx.lock.acquire(False):
                 try:
+                    if time.time() - tx.last <= tx.timeout:
+                        continue
                     self.txs.pop(tx.id, None)
                     tx.reset()
                 finally:
                     tx.lock.release()
 
-    def commit(self, txid):
+    @contextmanager
+    def active_tx(self, txid):
         tx = self.get_tx(txid)
         with tx.lock:
-            tx.touch()
+            self.get_tx(txid)  # close or reap may have won the lock
+            if time.time() - tx.last > tx.timeout:
+                self.txs.pop(txid, None)
+                tx.reset()
+                raise TagDbError("Transaction timed out", "tx")
+            try:
+                yield tx
+            finally:
+                tx.touch()
+
+    def commit(self, txid):
+        with self.active_tx(txid) as tx:
             with self.lock:
                 try:
                     for key in tx.dirty:
@@ -1715,9 +1736,7 @@ class _Engine(object):
                     tx.reset()
 
     def rollback(self, txid):
-        tx = self.get_tx(txid)
-        with tx.lock:
-            tx.touch()
+        with self.active_tx(txid) as tx:
             tx.reset()
 
     def close(self, txid):
@@ -1770,12 +1789,16 @@ class _IgnitionStore(object):
         return self.BasicDataset(names, jt, self.jarray.array(data, self.obj_array))
 
     def read_table(self, path):
-        qv, doc = system.tag.readBlocking([path, path + ".documentation"])
+        qv, doc, dtype = system.tag.readBlocking([path, path + ".documentation", path + ".dataType"])
         if not qv.quality.isGood():
             q = str(qv.quality)
             if "NotFound" in q:
                 return None
             raise TagDbError("cannot read %s: %s" % (path, q), "database")
+        if not dtype.quality.isGood() or str(dtype.value).lower() != "dataset":
+            raise TagDbError("%s is not a Dataset tag" % path, "database")
+        if not doc.quality.isGood():
+            raise TagDbError("cannot read documentation for %s" % path, "database")
         ds = qv.value
         if ds is None:
             ds = self.dataset([], [], [])
@@ -1807,7 +1830,9 @@ class _IgnitionStore(object):
             raise TagDbError("write to %s failed: %s" % (t.path, q), "database")
         if t.meta_changed:
             parent, name = _split_path(t.path)
-            system.tag.configure(parent, [{"name": name, "documentation": json.dumps(t.meta)}], "m")
+            q = system.tag.configure(parent, [{"name": name, "documentation": json.dumps(t.meta)}], "m")[0]
+            if not q.isGood():
+                raise TagDbError("dataset written but metadata update failed for %s: %s" % (t.path, q), "database")
 
     def exists(self, path):
         return bool(system.tag.exists(path))
@@ -1824,12 +1849,16 @@ class _IgnitionStore(object):
         self.ensure_folder(parent)
         cfg = {"name": name, "tagType": "AtomicTag", "valueSource": "memory", "dataType": "DataSet",
                "value": self.dataset(cols, types, []), "documentation": json.dumps(meta)}
-        q = system.tag.configure(parent, [cfg], "o")[0]
+        q = system.tag.configure(parent, [cfg], "a")[0]
         if not q.isGood():
             raise TagDbError("cannot create %s: %s" % (path, q), "database")
 
     def drop_table(self, path):
-        system.tag.deleteTags([path])
+        if self.read_table(path) is None:
+            raise TagDbError("missing table %s" % path, "database")
+        q = system.tag.deleteTags([path])[0]
+        if not q.isGood():
+            raise TagDbError("cannot delete %s: %s" % (path, q), "database")
 
     def list_tables(self, folder):
         out = []
