@@ -252,13 +252,19 @@ The same limits as tagdb apply. Every query reads the whole collection, every ch
 
 Failures raise `docdb.DocDbError`, whose `kind` is `query`, `update`, `value`, `constraint` (duplicate `_id`) or `database`.
 
-### Tests
+## Tests
 
-The docdb tests use a stand-in for `system.tag`, so they run without a Gateway:
+The tests use stand-ins for Ignition's tag functions, so they run without a Gateway:
+
+```bash
+jython tests/test_tagdb.py
+```
 
 ```bash
 jython tests/test_docdb.py
 ```
+
+They also run on Python 3, except for the tagdb tests that build datasets, which need Jython 2.7.
 
 ## License
 
